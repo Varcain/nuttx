@@ -34,8 +34,8 @@
 
 #include <nuttx/irq.h>
 #include <nuttx/i2c/i2c_master.h>
+#include <nuttx/audio/audio_i2s.h>
 #include <nuttx/audio/i2s.h>
-#include <nuttx/audio/pcm.h>
 #include <nuttx/audio/wm8994.h>
 
 #include <arch/board/board.h>
@@ -47,11 +47,13 @@
 #include "stm32_sai.h"
 #include "stm32_pwr.h"
 #include "stm32_rcc.h"
+#include "stm32_dtcm.h"
 
 #define HAVE_WM8994
 #define WM8994_I2C_ADDRESS (0x34 >> 1)
 #define WM8994_I2C_BUS  3
-#define WM8994_SAI_BUS  2
+#define WM8994_SAI_BUS  2    /* SAI2 Block A (TX/playback) */
+#define WM8994_SAI_RX   3    /* SAI2 Block B (RX/recording) */
 
 #ifdef HAVE_WM8994
 
@@ -221,11 +223,12 @@ static uint32_t stm32_wm8994_sampleratecb(struct i2s_dev_s *dev,
 int stm32_wm8994_initialize(int minor)
 {
   struct audio_lowerhalf_s *wm8994;
-  struct audio_lowerhalf_s *pcm;
+  struct audio_lowerhalf_s *play_dev;
+  struct audio_lowerhalf_s *record_dev;
   struct i2c_master_s *i2c;
-  struct i2s_dev_s *i2s;
+  struct i2s_dev_s *i2s_tx;
+  struct i2s_dev_s *i2s_rx;
   static bool initialized = false;
-  char devname[12];
   int ret;
 
   audinfo("minor %d\n", minor);
@@ -235,11 +238,9 @@ int stm32_wm8994_initialize(int minor)
 
   if (!initialized)
     {
-      /* Configure MC01 to drive the master clock of the CODEC at 8MHz */
+      /* Initialize the DTCM heap for DMA-safe audio buffer allocation */
 
-      /* stm32_configgpio(GPIO_MCO1);
-       * stm32_mco1config(RCC_CFGR_MCO1_HSE, RCC_CFGR_MCO1PRE_NONE);
-       */
+      dtcm_initialize();
 
       /* Get an instance of the I2C interface for the CODEC */
 
@@ -251,21 +252,39 @@ int stm32_wm8994_initialize(int minor)
           goto error;
         }
 
-      /* Get an instance of the I2S interface for the CODEC data streams */
+      /* Get an instance of the I2S/SAI interface for TX (playback) */
 
-      i2s = stm32_sai_initialize(WM8994_SAI_BUS, stm32_wm8994_sampleratecb);
-      if (!i2s)
+      i2s_tx = stm32_sai_initialize(WM8994_SAI_BUS,
+                                     stm32_wm8994_sampleratecb);
+      if (!i2s_tx)
         {
-          auderr("stm32_sai_initialize failed\n");
+          auderr("stm32_sai_initialize (TX) failed\n");
           ret = -ENODEV;
           goto error;
         }
 
-      /* Now we can use these I2C and I2S interfaces to initialize the
-       * CODEC which will return an audio interface.
+      /* Configure PLLI2S for 44100 Hz BEFORE enabling SAI, so the
+       * WM8994 receives the correct MCLK frequency (256 * 44100 =
+       * 11,289,600 Hz) during codec I2C register setup.  The codec
+       * uses MCLK1 directly (no FLL), so it must be correct from the
+       * start.  Then enable SAI2 Block A to output MCLK.
        */
 
-      wm8994 = wm8994_initialize(i2c, i2s, &g_wm8994.lower);
+      stm32_wm8994_sampleratecb(i2s_tx, 44100);
+
+      {
+        volatile uint32_t *sai2a_cr1 =
+          (volatile uint32_t *)STM32F7_SAI2_A_BASE;
+        *sai2a_cr1 |= SAI_CR1_SAIEN;
+      }
+
+      /* Initialize the WM8994 codec via I2C.  This configures all codec
+       * registers (output, input, clocking, etc).  We use the returned
+       * audio interface only for codec init - actual data flow goes
+       * through audio_i2s directly to SAI.
+       */
+
+      wm8994 = wm8994_initialize(i2c, i2s_tx, &g_wm8994.lower);
       if (!wm8994)
         {
           auderr("wm8994_initialize failed\n");
@@ -273,29 +292,49 @@ int stm32_wm8994_initialize(int minor)
           goto error;
         }
 
-      /* No we can embed the WM8994/I2C/I2S conglomerate into a PCM decoder
-       * instance so that we will have a PCM front end for the the WM8994
-       * driver.
+      /* Register SAI2 Block A (TX) as playback device via audio_i2s.
+       * This bypasses the WM8994 driver's complex buffer management
+       * and PCM decoder wrapper, giving us direct DMA access.
        */
 
-      pcm = pcm_decode_initialize(wm8994);
-      if (pcm == NULL)
+      play_dev = audio_i2s_initialize(i2s_tx, true);
+      if (play_dev == NULL)
         {
-          auderr("ERROR: Failed create the PCM decoder\n");
+          auderr("audio_i2s_initialize (TX) failed\n");
           ret = -ENODEV;
           goto error;
         }
 
-      /* Create a device name */
-
-      snprintf(devname, sizeof(devname), "pcm%d", minor);
-
-      /* Finally, we can register the ADAU1961/I2C/I2S audio device. */
-
-      ret = audio_register(devname, pcm);
+      ret = audio_register("pcm0", play_dev);
       if (ret < 0)
         {
-          auderr("failed to register /dev/%s device: %d\n", devname, ret);
+          auderr("failed to register /dev/audio/pcm0: %d\n", ret);
+          goto error;
+        }
+
+      /* Initialize SAI2 Block B (RX) for recording */
+
+      i2s_rx = stm32_sai_initialize(WM8994_SAI_RX,
+                                     stm32_wm8994_sampleratecb);
+      if (!i2s_rx)
+        {
+          auderr("stm32_sai_initialize (RX) failed\n");
+          ret = -ENODEV;
+          goto error;
+        }
+
+      record_dev = audio_i2s_initialize(i2s_rx, false);
+      if (record_dev == NULL)
+        {
+          auderr("audio_i2s_initialize (RX) failed\n");
+          ret = -ENODEV;
+          goto error;
+        }
+
+      ret = audio_register("pcm1", record_dev);
+      if (ret < 0)
+        {
+          auderr("failed to register /dev/audio/pcm1: %d\n", ret);
           goto error;
         }
 

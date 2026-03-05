@@ -72,8 +72,8 @@
 #define WM8994_INPUT_DEVICE_INPUT_LINE_2                      ((uint16_t)0x0400)
 #define WM8994_INPUT_DEVICE_DIGITAL_MIC1_MIC2                 ((uint16_t)0x0800)
 
-#define WM8994_DEFAULT_OUTPUT_DEVICE                          (WM8994_OUTPUT_DEVICE_SPEAKER)
-#define WM8994_DEFAULT_INPUT_DEVICE                           (WM8994_INPUT_DEVICE_DIGITAL_MIC1_MIC2)
+#define WM8994_DEFAULT_OUTPUT_DEVICE                          (WM8994_OUTPUT_DEVICE_HEADPHONE)
+#define WM8994_DEFAULT_INPUT_DEVICE                           (WM8994_INPUT_DEVICE_INPUT_LINE_1)
 #define WM8994_STARTUP_MODE_COLD                              (1)
 
 /****************************************************************************
@@ -179,9 +179,7 @@ static void    *wm8994_workerthread(pthread_addr_t pvarg);
 /* Initialization */
 
 static void     wm8994_audio_output(FAR struct wm8994_dev_s *priv);
-#if 0 /* Not used */
 static void     wm8994_audio_input(FAR struct wm8994_dev_s *priv);
-#endif
 #ifdef WM8994_USE_FFLOCK_INT
 static void     wm8994_configure_ints(FAR struct wm8994_dev_s *priv);
 #else
@@ -2220,26 +2218,80 @@ static void wm8994_audio_output(FAR struct wm8994_dev_s *priv)
  *
  */
 
-#if 0 /* Not used */
 static void wm8994_audio_input(FAR struct wm8994_dev_s *priv)
 {
-  /* Analogue Left Input 0  */
+  /* Configure LINE_IN_1 input path via raw register writes.
+   * The symbolic macros are not available in NuttX's WM8994 header.
+   */
 
-  wm8994_writereg(priv, WM8994_ANA_LEFT_IN0, WM8994_INMUTE);
+  /* Input Mixer 1: IN1LP/IN1LN to input mixer */
 
-  /* Analogue Right Input 0 */
+  wm8994_writereg(priv, 0x028, 0x0011);
 
-  wm8994_writereg(priv, WM8994_ANA_RIGHT_IN0, WM8994_IN_VOL(5));
+  /* Input Mixer 3: IN1L_TO_MIXINL enabled, 0dB, NO output-to-input
+   * feedback.  Bits [2:0] = MIXOUTL_MIXINL_VOL must be 0 (muted)
+   * to prevent output mixer feeding back into input mixer.
+   * Old value 0x0025 had bits[2:0]=5 enabling feedback loop!
+   */
 
-  /* Analogue Left Input 1 */
+  wm8994_writereg(priv, 0x029, 0x0020);
 
-  wm8994_writereg(priv, WM8994_ANA_LEFT_IN1, 0);
+  /* Input Mixer 4: IN1R_TO_MIXINR enabled, 0dB, no feedback */
 
-  /* Analogue Right Input 1 */
+  wm8994_writereg(priv, 0x02a, 0x0020);
 
-  wm8994_writereg(priv, WM8994_ANA_RIGHT_IN1, WM8994_IP_SEL_N_IN2L);
+  /* Power Management 4: Enable ADCL, ADCR, AIF1ADC1L, AIF1ADC1R */
+
+  wm8994_writereg(priv, 0x004, 0x0303);
+
+  /* AIF1 DRC1: Enable DRC and signal detect (matches FreeRTOS/Zephyr) */
+
+  wm8994_writereg(priv, 0x440, 0x00db);
+
+  /* Power Management 2: Enable MIXINL, MIXINR, IN1L, IN1R, OPCLK */
+
+  wm8994_writereg(priv, 0x002, 0x6350);
+
+  /* AIF1 ADC1 Left Mixer Routing: ADC1L -> AIF1 */
+
+  wm8994_writereg(priv, 0x606, 0x0002);
+
+  /* AIF1 ADC1 Right Mixer Routing: ADC1R -> AIF1 */
+
+  wm8994_writereg(priv, 0x607, 0x0002);
+
+  /* GPIO 1 */
+
+  wm8994_writereg(priv, 0x700, 0x000d);
+
+  /* Left Line Input 1&2 Volume: -3dB (0x09), unmute.
+   * Was +9dB (0x11) matching Zephyr, but guitar clips at that level.
+   * R018 bits [4:0] = volume: 0x00=-16.5dB, 0x0B=0dB, 0x1F=+30dB
+   * Step size = 1.5 dB.  0x09 = -3dB.
+   */
+
+  wm8994_writereg(priv, 0x18, 0x000b);
+
+  /* Right Line Input 1&2 Volume: 0dB, unmute */
+
+  wm8994_writereg(priv, 0x1a, 0x000b);
+
+  /* ADC oversample enable - required for proper ADC operation */
+
+  wm8994_writereg(priv, 0x620, 0x0002);
+
+  /* AIF1 ADC1 HPF: enable high-pass filter */
+
+  wm8994_writereg(priv, 0x410, 0x1800);
+
+
+  /* Enable VMID and bias for input, preserving HPOUT bits set by
+   * wm8994_audio_output().  Read back current R001 to avoid clobbering.
+   */
+
+  priv->power_mgnt_reg_1 = wm8994_readreg(priv, 0x01) | 0x0013;
+  wm8994_writereg(priv, 0x01, priv->power_mgnt_reg_1);
 }
-#endif
 
 /* Name: wm8994_configure_ints
  *
@@ -2523,7 +2575,7 @@ static void wm8994_hw_reset(FAR struct wm8994_dev_s *priv)
         wm8994_writereg(priv, WM8994_AIF1_RATE, regval); /* 0x210 = 0x00a3 */
         break;
       case WM8994_AUDIO_FREQUENCY_44_100K:
-        regval = WM8994_AIF1CLK_RATE_2 | WM8994_AIF1_SR_44K;
+        regval = WM8994_AIF1CLK_RATE_3 | WM8994_AIF1_SR_44K;
         wm8994_writereg(priv, WM8994_AIF1_RATE, regval); /* 0x210 = 0x0013 */
         break;
       case WM8994_AUDIO_FREQUENCY_48K:
@@ -2552,18 +2604,10 @@ static void wm8994_hw_reset(FAR struct wm8994_dev_s *priv)
         break;
     }
 
-    if (WM8994_DEFAULT_INPUT_DEVICE == WM8994_INPUT_DEVICE_DIGITAL_MIC1_MIC2)
+    /* AIF1 Control: I2S format, 16-bit, right ADC to right channel */
 
-        /* regval = 0x4018 */
-
-        regval = WM8994_AIF1ADCR_RIGHT_ADC | WM8994_AIF1_WL_16BITS
-                                           | WM8994_AIF1_FMT_I2S;
-    else
-
-        /* regval = 0x4010 */
-
-        regval = WM8994_AIF1ADCR_RIGHT_ADC | WM8994_AIF1_WL_16BITS
-                                           | WM8994_AIF1_FMT_DSP;
+    regval = WM8994_AIF1ADCR_RIGHT_ADC | WM8994_AIF1_WL_16BITS
+                                       | WM8994_AIF1_FMT_I2S;
 
     /* 0x300 = */
 
@@ -2620,16 +2664,16 @@ static void wm8994_hw_reset(FAR struct wm8994_dev_s *priv)
       wm8994_writereg(priv, WM8994_AIF1_DAC1_FILTERS1, regval); /* 0x420 = 0x0000 */
     }
 
-    regval = 0;
+    regval = 0x0300;
     wm8994_writereg(priv, WM8994_PM3, regval); /* 0x03 = 0x0300 */
 
-    regval = 0;
+    regval = 0x0000;
     wm8994_writereg(priv, WM8994_SPKMIXL_ATT, regval); /* 0x22 = 0x0000 */
 
-    regval = 0;
+    regval = 0x0000;
     wm8994_writereg(priv, WM8994_SPKMIXR_ATT, regval); /* 0x23 = 0x0000 */
 
-    regval = 0;
+    regval = 0x0300;
     wm8994_writereg(priv, WM8994_SPEAKER_MIXER, regval); /* 0x36 = 0x0300 */
 
     regval = 0;
@@ -2645,21 +2689,21 @@ static void wm8994_hw_reset(FAR struct wm8994_dev_s *priv)
     regval = priv->power_mgnt_reg_1;
     wm8994_writereg(priv, WM8994_PM1, regval); /* 0x01 = power_mgnt_reg_1 */
 
-    regval = 0;
+    regval = 0x0022;
     wm8994_writereg(priv, WM8994_ANA_HP1, regval); /* 0x60 = 0x0022 */
 
-    regval = 0;
+    regval = 0x9F25;
     wm8994_writereg(priv, WM8994_CHARGE_PUMP1, regval); /* 0x4c = 0x9F25 */
 
     up_mdelay(15);
 
-    regval = 0;
+    regval = 0x0001;
     wm8994_writereg(priv, WM8994_OUTPUT_MIXER1, regval); /* 0x2d = 0x0001 */
 
-    regval = 0;
+    regval = 0x0001;
     wm8994_writereg(priv, 0x2e, regval); /* 0x2e = 0x0001 */
 
-    regval = 0;
+    regval = 0x0030 | 0x0300;
     wm8994_writereg(priv, 0x03, regval); /* 0x03 = 0x0030 | 0x0300 */
 
     regval = 0x0033;
@@ -2737,6 +2781,7 @@ static void wm8994_hw_reset(FAR struct wm8994_dev_s *priv)
   /* Configure the WM8994 hardware as an audio output device */
 
   wm8994_audio_output(priv);
+  wm8994_audio_input(priv);
 
   /* Configure interrupts */
 

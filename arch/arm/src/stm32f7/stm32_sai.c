@@ -67,6 +67,7 @@
 #include "stm32_gpio.h"
 #include "stm32_sai.h"
 #include "stm32_pwr.h"
+#include "stm32_dtcm.h"
 
 #ifdef CONFIG_STM32F7_SAI
 
@@ -144,25 +145,25 @@
  * priority.
  */
 
-#  define SAI_RXDMA8_CONFIG   (DMA_SCR_PFCTRL | DMA_SCR_DIR_P2M|DMA_SCR_MINC | \
+#  define SAI_RXDMA8_CONFIG   (DMA_SCR_DIR_P2M | DMA_SCR_MINC | \
                                   DMA_SCR_PSIZE_8BITS | DMA_SCR_MSIZE_8BITS | \
-                                  DMA_SCR_PBURST_INCR4 | DMA_SCR_MBURST_INCR4)
-#  define SAI_RXDMA16_CONFIG   (DMA_SCR_PFCTRL | DMA_SCR_DIR_P2M|DMA_SCR_MINC | \
+                                  DMA_SCR_PBURST_SINGLE | DMA_SCR_MBURST_SINGLE)
+#  define SAI_RXDMA16_CONFIG   (DMA_SCR_DIR_P2M | DMA_SCR_MINC | \
                                   DMA_SCR_PSIZE_16BITS | DMA_SCR_MSIZE_16BITS | \
-                                  DMA_SCR_PBURST_INCR4 | DMA_SCR_MBURST_INCR4)
-#  define SAI_RXDMA32_CONFIG   (DMA_SCR_PFCTRL | DMA_SCR_DIR_P2M|DMA_SCR_MINC | \
+                                  DMA_SCR_PBURST_SINGLE | DMA_SCR_MBURST_SINGLE)
+#  define SAI_RXDMA32_CONFIG   (DMA_SCR_DIR_P2M | DMA_SCR_MINC | \
                                   DMA_SCR_PSIZE_32BITS | DMA_SCR_MSIZE_32BITS | \
-                                  DMA_SCR_PBURST_INCR4 | DMA_SCR_MBURST_INCR4)
+                                  DMA_SCR_PBURST_SINGLE | DMA_SCR_MBURST_SINGLE)
 
 #  define SAI_TXDMA8_CONFIG    (DMA_SCR_DIR_M2P | DMA_SCR_MINC | \
                                   DMA_SCR_PSIZE_8BITS | DMA_SCR_MSIZE_8BITS | \
-                                  DMA_SCR_PBURST_INCR4 | DMA_SCR_MBURST_INCR4)
+                                  DMA_SCR_PBURST_SINGLE | DMA_SCR_MBURST_SINGLE)
 #  define SAI_TXDMA16_CONFIG   (DMA_SCR_DIR_M2P | DMA_SCR_MINC | \
                                   DMA_SCR_PSIZE_16BITS | DMA_SCR_MSIZE_16BITS | \
-                                  DMA_SCR_PBURST_INCR4 | DMA_SCR_MBURST_INCR4)
+                                  DMA_SCR_PBURST_SINGLE | DMA_SCR_MBURST_SINGLE)
 #  define SAI_TXDMA32_CONFIG   (DMA_SCR_DIR_M2P | DMA_SCR_MINC | \
                                   DMA_SCR_PSIZE_32BITS | DMA_SCR_MSIZE_32BITS | \
-                                  DMA_SCR_PBURST_INCR4 | DMA_SCR_MBURST_INCR4)
+                                  DMA_SCR_PBURST_SINGLE | DMA_SCR_MBURST_SINGLE)
 #endif
 
 /****************************************************************************
@@ -250,6 +251,8 @@ static int      sai_receive(struct i2s_dev_s *dev, struct ap_buffer_s *apb,
 static int      sai_send(struct i2s_dev_s *dev, struct ap_buffer_s *apb,
                   i2s_callback_t callback, void *arg,
                   uint32_t timeout);
+static int      sai_ioctl(struct i2s_dev_s *dev, int cmd,
+                  unsigned long arg);
 
 /****************************************************************************
  * Private Data
@@ -270,6 +273,10 @@ static const struct i2s_ops_s g_i2sops =
   .i2s_txsamplerate = sai_samplerate,
   .i2s_txdatawidth  = sai_datawidth,
   .i2s_send         = sai_send,
+
+  /* Ioctl */
+
+  .i2s_ioctl        = sai_ioctl,
 };
 
 /* SAI1 state */
@@ -1532,7 +1539,10 @@ static void sai_portinitialize(struct stm32f7_sai_s *priv)
   sai_modifyreg(priv, STM32F7_SAI_CR1_OFFSET, SAI_CR1_SYNCEN_MASK,
                 priv->syncen);
 
-  sai_modifyreg(priv, STM32F7_SAI_CR1_OFFSET, 0, SAI_CR1_OUTDRIV);
+  sai_modifyreg(priv, STM32F7_SAI_CR1_OFFSET,
+                SAI_CR1_MONO | SAI_CR1_CKSTR,
+                SAI_CR1_OUTDRIV | SAI_CR1_MONO |
+                (priv->syncen ? SAI_CR1_CKSTR : 0));
 
   sai_modifyreg(priv, STM32F7_SAI_CR2_OFFSET, SAI_CR2_FTH_MASK,
                 SAI_CR2_FTH_1QF);
@@ -1549,6 +1559,74 @@ static void sai_portinitialize(struct stm32f7_sai_s *priv)
 
   sai_modifyreg(priv, STM32F7_SAI_CR1_OFFSET, 0, SAI_CR1_SAIEN);
   sai_dump_regs(priv, "After initialization");
+}
+
+/****************************************************************************
+ * Name: sai_ioctl
+ *
+ * Description:
+ *   Handle I2S ioctls.  AUDIOIOC_ALLOCBUFFER / AUDIOIOC_FREEBUFFER are
+ *   serviced from the DTCM heap when available.
+ *
+ ****************************************************************************/
+
+static int sai_ioctl(struct i2s_dev_s *dev, int cmd, unsigned long arg)
+{
+  switch (cmd)
+    {
+      case AUDIOIOC_START:
+        {
+          /* SAI DMA transfers are started by enqueuebuffer, not here. */
+
+          return OK;
+        }
+
+      case AUDIOIOC_GETBUFFERINFO:
+        {
+          FAR struct ap_buffer_info_s *info =
+              (FAR struct ap_buffer_info_s *)arg;
+          info->nbuffers = 8;
+          info->buffer_size = 1024;
+          return OK;
+        }
+
+#ifdef HAVE_DTCM_HEAP
+      case AUDIOIOC_ALLOCBUFFER:
+        {
+          FAR struct audio_buf_desc_s *bufdesc =
+              (FAR struct audio_buf_desc_s *)arg;
+          int bufsize = sizeof(struct ap_buffer_s) + bufdesc->numbytes;
+          FAR struct ap_buffer_s *apb;
+
+          apb = mm_zalloc(g_dtcm_heap, bufsize);
+          if (apb == NULL)
+            {
+              return -ENOMEM;
+            }
+
+          apb->i.channels = 1;
+          apb->crefs      = 1;
+          apb->nmaxbytes  = bufdesc->numbytes;
+          apb->nbytes     = 0;
+          apb->flags      = 0;
+          apb->samp       = (FAR uint8_t *)(apb + 1);
+          nxmutex_init(&apb->lock);
+          *bufdesc->u.pbuffer = apb;
+          return sizeof(struct audio_buf_desc_s);
+        }
+
+      case AUDIOIOC_FREEBUFFER:
+        {
+          FAR struct audio_buf_desc_s *bufdesc =
+              (FAR struct audio_buf_desc_s *)arg;
+          mm_free(g_dtcm_heap, bufdesc->u.buffer);
+          return sizeof(struct audio_buf_desc_s);
+        }
+#endif
+
+      default:
+        return -ENOTTY;
+    }
 }
 
 /****************************************************************************
